@@ -124,6 +124,38 @@ for (const [cmd, runs] of commands) {
   report.epkg = { ...stats(samples), payloadBytes: payload.length };
 }
 
+// ------------------------------------------------- 5. worker vs inline boot ---
+{
+  // While the kernel boots, count how often the calling thread's event loop
+  // actually gets a turn. Inline boot starves it; a worker boot does not.
+  const lag = async (useWorker) => {
+    let ticks = 0;
+    let max = 0;
+    let last = performance.now();
+    const timer = setInterval(() => {
+      ticks++;
+      const now = performance.now();
+      max = Math.max(max, now - last - 10);
+      last = now;
+    }, 10);
+    const t0 = performance.now();
+    const { Worker } = await import('node:worker_threads');
+    const l = await Linux.create({
+      memory: 256,
+      worker: useWorker,
+      createWorker: useWorker
+        ? () => new Worker(new URL('file://' + join(ROOT, 'dist', 'kernel-worker.js')), { type: 'module' })
+        : undefined,
+    });
+    const boot = performance.now() - t0;
+    await l.shutdown();
+    clearInterval(timer);
+    return { boot: +boot.toFixed(0), ticks, mainThreadStallMax: +max.toFixed(0) };
+  };
+  report.bootInline = await lag(false);
+  report.bootWorker = await lag(true);
+}
+
 await linux.shutdown();
 
 if (json) {
@@ -143,5 +175,10 @@ if (json) {
   }
   row('compiled wasm binary (ELF loader)', report.elf, `n=${report.elf.n}, ${(report.elf.bytes / 1024).toFixed(0)} KB`);
   row(`epkg install ${(report.epkg.payloadBytes / 1024).toFixed(0)} KB + sha256`, report.epkg, `n=${report.epkg.n}`);
+  console.log('\nboot placement (event-loop lag measured on the calling thread):');
+  console.log('  inline boot   ' + String(report.bootInline.boot).padStart(6) + ' ms boot, ' +
+    String(report.bootInline.ticks).padStart(3) + ' event-loop turns during boot');
+  console.log('  worker boot   ' + String(report.bootWorker.boot).padStart(6) + ' ms boot, ' +
+    String(report.bootWorker.ticks).padStart(3) + ' event-loop turns during boot');
   console.log('');
 }

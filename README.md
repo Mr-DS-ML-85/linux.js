@@ -203,10 +203,12 @@ The kernel-side virtio-net wiring lights up once the networking build of `lkl.wa
 | `linux.readdir / stat / exists / mkdir / rm / cp` | Filesystem ops (`cp`/`rm` support recursion). |
 | `linux.getKernelVersion / getStats / kernelLog` | Introspection (`getStats().hostThreads` = live/peak host threads). |
 | `linux.agent(config)` | Sandboxed agent surface (see above). |
-| `linux.exec(cmd)` / `which(cmd)` | Runs the built-in userland (30 commands, pipes, redirects) over real kernel syscalls; `which` knows them. |
+| `linux.exec(cmd)` / `which(cmd)` | Runs the built-in userland (30 commands, pipes, redirects) over real kernel syscalls, and **runs programs on PATH** through the ELF/wasm loader. `which` knows both. |
 | `linux.stream(cmd)` / `linux.shellSession()` | Line-chunked output; a shell whose cwd/env persist between calls. |
 | `linux.shutdown / kill` | Lifecycle (halts the kernel and joins its threads). |
-| `linux.snapshot()` / `Linux.restore(snap)` | API stable; throws `SnapshotNotSupportedError` until LKL exposes a checkpoint hook. |
+| `linux.snapshot()` / `Linux.restore(snap)` | Captures the guest filesystem + boot parameters and restores them into a fresh kernel. `supportsCheckpoint: false` — freezing live processes still needs an LKL hook. |
+| `linux.listProcesses()` | The process table the shell keeps for binaries it started. |
+| `Linux.create({ worker: true })` | Boots the kernel inside a Worker, so the calling thread never blocks (5 → 36 event-loop turns during boot). |
 
 Config:
 
@@ -268,19 +270,27 @@ driving the real VFS. Kernel panics surface as `KernelPanicError` instead of
 hanging; WARN/BUG splats carry wasm stack traces in `kernelLog()`. Shutdown
 halts the kernel and joins its threads.
 
-**Not yet:** guest **ELF binaries** cannot be executed — LKL's `binfmt_elf`
-would map wasm bytecode as text, so `./program`, `/bin/sh script.sh` and
-`npm test` inside the sandbox need a wasm-native process model in the kernel (a
-custom `binfmt_wasm` loader plus a process abstraction). `snapshot()` /
-`restore()` still need a deterministic kernel checkpoint from upstream; the
-filesystem itself can already be serialised through the file APIs. The root
-filesystem is an in-memory ramfs — nothing persists across instances, and there
-is no block device yet (ext4 is compiled in, but needs a disk to mount).
+**Programs:** a command on PATH runs as a real process. It is executed
+natively when its code is WebAssembly, and its syscalls go to the guest kernel
+(`exec('hello world')` → exit 0, `ps -e` shows it, `which hello` finds it).
+x86 ELF is refused with the reason rather than emulated. See
+[Compiled binaries, without a VM](#compiled-binaries-without-a-vm).
 
-**Threading note:** `Linux.create()` calls into the kernel synchronously, so
-boot blocks the calling JS thread for the boot duration. In browsers, run it in
-a Worker if that matters, and serve the page with COOP/COEP headers
-(`SharedArrayBuffer` is required).
+**Snapshots:** `snapshot()` captures the guest filesystem and boot parameters;
+`Linux.restore()` boots a fresh kernel and replays them (~350 ms). Freezing live
+processes needs an LKL checkpoint hook, so `supportsCheckpoint` is `false` until
+then — the field is there so nothing about the API has to change when it lands.
+
+**Not yet:** the root filesystem is an in-memory ramfs on top of that snapshot
+mechanism — there is no block device yet, so ext4 images cannot be mounted
+(`CONFIG_EXT4_FS` is compiled in; the virtio-blk host ops are specified in
+[docs/ROADMAP.md](docs/ROADMAP.md#2-block-device--persistent-ext4-images--open-specified)).
+Networking is off in the kernel config, so the transport has nothing to talk to yet.
+
+**Threading note:** `Linux.create()` boots synchronously on the calling thread by
+default. Pass `worker: true` to boot the kernel inside a dedicated Worker — the
+page stays responsive during boot and during every syscall. Browsers still need
+COOP/COEP headers, because the kernel's own threads require `SharedArrayBuffer`.
 
 ---
 
@@ -321,13 +331,14 @@ Working today:
 - Agent sandbox: workdir-confined file staging, LLM file tools, allow/deny lists
 - Strict link: unresolved kernel symbols fail the build
 
-Next:
-- [ ] Guest userland (wasm-native process model) → `exec()`, agent shell tools
-- [ ] Block device + persistent ext4 images
-- [ ] First prebuilt `lkl.wasm` published via the release workflow
-- [ ] Boot off the calling thread (run the kernel entirely in Workers)
-- [ ] Kernel-side virtio-net wired to the transport
-- [ ] Snapshot/restore once LKL adds a checkpoint hook
+Roadmap (status per item, with the exact remaining work, in
+[docs/ROADMAP.md](docs/ROADMAP.md)):
+- [x] Guest userland (wasm-native process model) → `exec()`, agent shell tools
+- [ ] Block device + persistent ext4 images — specified
+- [x] First prebuilt `lkl.wasm` published via the release workflow
+- [x] Boot off the calling thread (run the kernel entirely in Workers)
+- [ ] Kernel-side virtio-net wired to the transport — specified
+- [x] Snapshot/restore of filesystem state (process checkpointing waits on LKL)
 
 ---
 

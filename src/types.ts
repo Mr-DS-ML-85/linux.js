@@ -33,10 +33,23 @@ export interface LinuxConfig {
   commandTimeout?: number;
 
   /**
-   * @deprecated Unused: boot runs synchronously to completion (or throws
-   * KernelPanicError) and there is no shell prompt to wait for.
+   * @deprecated Unused for the inline adapter: boot runs synchronously to
+   * completion (or throws KernelPanicError) and there is no shell prompt to
+   * wait for. In `worker: true` mode it is the per-call timeout of the worker
+   * RPC instead.
    */
   bootTimeout?: number;
+
+  /**
+   * Boot the kernel inside a dedicated Worker instead of the calling thread.
+   * The page stays responsive during the ~300 ms boot and during every
+   * syscall. Requires a Worker in the runtime (browser, or Node with
+   * `createWorker` supplied).
+   */
+  worker?: boolean;
+
+  /** Builds the kernel worker. Defaults to `new Worker('./kernel-worker.js')`. */
+  createWorker?: () => import('./worker-adapter.js').WorkerLike;
 
   /**
    * Enable networking. Maps to LKL's host network ops.

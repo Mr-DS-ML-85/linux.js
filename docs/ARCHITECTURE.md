@@ -227,3 +227,68 @@ node scripts/bench-elf.mjs
   are approximations.
 - **Guest RAM is fixed at creation.** No ballooning, no swap.
 - Booting costs ~310 ms; keep one instance alive rather than creating one per call.
+
+---
+
+## 9. The process model (roadmap item 1)
+
+A command name that is not a built-in is a **program**, not an error.
+
+```mermaid
+flowchart TD
+    C["exec('hello world')"] --> B{"built-in?"}
+    B -->|yes| BL["run the JS command<br/>(real syscalls)"]
+    B -->|no| P["resolve on PATH<br/>stat() per PATH entry"]
+    P -->|not found| E127["exit 127"]
+    P -->|found| V["snapshot the VFS<br/>(bounded 8 MB view)"]
+    V --> L["ELF/wasm loader<br/>native execution"]
+    L --> S["syscalls → guest kernel"]
+    S --> W["write-back changed files"]
+    W --> T["process table (ps, listProcesses)"]
+```
+
+`ps -e` shows the result, and the agent's `run_shell` tool inherits the whole path.
+
+## 10. Boot placement (roadmap item 4)
+
+```mermaid
+sequenceDiagram
+    participant App as calling thread
+    participant W as kernel worker
+    participant K as LKL (wasm) + pthread workers
+
+    App->>W: new Worker(kernel-worker.js)
+    App->>W: load() → lkl.js, instantiate
+    App->>W: boot(256, cmdline)
+    W->>K: linuxjs_boot() — blocks *this* worker only
+    K-->>W: kernel up (version)
+    W-->>App: { version, hostThreads }
+    loop every syscall
+        App->>W: op (postMessage)
+        W->>K: lkl_sys_*
+        K-->>W: result
+        W-->>App: value (transferred buffer)
+    end
+```
+
+Measured: inline boot leaves the calling thread **5** event-loop turns during
+332 ms; worker boot leaves it **36** during 370 ms.
+
+## 11. Snapshot semantics (roadmap item 6)
+
+```mermaid
+flowchart LR
+    subgraph now["implemented"]
+        A["walk guest /<br/>(skip proc, sys, dev)"] --> B["SnapshotV1<br/>files + dirs + boot params"]
+        B --> C["serializeSnapshot<br/>magic LINUXJS1"]
+        C --> D["Linux.restore<br/>boot + replay files"]
+    end
+    subgraph upstream["blocked on LKL"]
+        E["freeze processes"] --> F["memory + kernel state"]
+        F --> G["supportsCheckpoint: true"]
+    end
+    now -.->|"state, not processes"| upstream
+```
+
+The envelope carries `memory` and `state` fields that stay empty until a
+checkpoint hook exists; `supportsCheckpoint` says which kind of snapshot you hold.
