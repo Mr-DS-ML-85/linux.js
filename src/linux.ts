@@ -10,7 +10,8 @@ import { LklAdapter } from './lkl-adapter.js';
 import { buildAgent, type AgentConfig, type AgentSandbox } from './agent.js';
 import { SnapshotNotSupportedError, type SnapshotV1 } from './snapshot.js';
 import { Shell } from './userland.js';
-import type { ShellState } from './userland.js';
+import type { ShellState, GuestProcess, ProgramRunner } from './userland.js';
+import { ElfProgram, prefetchView } from './elfloader.js';
 
 /** Structural view of the kernel handle the built-in userland drives. */
 type FsHostLike = import('./userland.js').FsHost;
@@ -47,6 +48,9 @@ export class Linux {
   private _kernelVersion?: string;
   /** Kernel console output captured so far (see {@link kernelLog}). */
   private consoleLog = '';
+  /** Guest processes started by the built-in shell (the wasm-native model). */
+  private processes: GuestProcess[] = [];
+  private nextPid = 100;
 
   private constructor(adapter: LklAdapter, config: LinuxConfig & typeof DEFAULTS) {
     this.adapter = adapter;
@@ -140,6 +144,7 @@ export class Linux {
     this.assertRunning();
     if (!this.shell || state) {
       this.shell = new Shell(this as unknown as FsHostLike, state ?? { cwd: '/', env: {} });
+      this.shell.programs = this.programRunner();
     }
     return this.shell;
   }
@@ -251,13 +256,13 @@ export class Linux {
   }
 
   /**
-   * Is `command` resolvable on the guest PATH? Always false in this build:
-   * there is no guest userland to run.
+   * Is `command` runnable — a built-in, or a program installed on the guest PATH?
    */
   async which(command: string): Promise<boolean> {
     this.assertRunning();
     const { BUILTINS } = await import('./userland.js');
-    return BUILTINS.includes(command);
+    if (BUILTINS.includes(command)) return true;
+    return (await this.programRunner().resolve(command, '/usr/bin:/bin')) !== null;
   }
 
   /**
@@ -282,8 +287,89 @@ export class Linux {
     return this._kernelVersion || 'unknown';
   }
 
-  getStats(): LinuxStats {
+  /** Processes the built-in shell has started (running and recently exited). */
+  listProcesses(): GuestProcess[] {
+    return this.processes.map((p) => ({ ...p }));
+  }
+
+  /**
+   * The wasm-native process model: a name that is not a built-in is looked up on
+   * PATH and executed with the ELF/wasm loader. The program's file syscalls are
+   * served from this kernel's real filesystem (a bounded view is taken before it
+   * starts) and anything it writes is committed back afterwards.
+   */
+  private programRunner(): ProgramRunner {
+    const self = this;
+    const VIEW_MAX = 8 * 1024 * 1024;
     return {
+      async resolve(name: string, pathEnv: string): Promise<string | null> {
+        for (const dir of pathEnv.split(':')) {
+          if (!dir) continue;
+          const candidate = `${dir === '/' ? '' : dir}/${name}`;
+          try {
+            const st = await self.stat(candidate);
+            if (st && !st.isDirectory) return candidate;
+          } catch { /* keep looking */ }
+        }
+        return null;
+      },
+
+      async run(path: string, argv: string[], stdin: string, _env: Record<string, string>) {
+        const program = ElfProgram.parse(await self.readBinary(path));
+        const view = await prefetchView(
+          async (dir) => (await self.readdir(dir)).map((e) => ({ name: e.name, isDirectory: e.isDirectory })),
+          (file) => self.readBinary(file),
+          VIEW_MAX,
+        );
+        // procfs is synthesised per run, so hand the program live values.
+        for (const procPath of ['/proc/version', '/proc/uptime', '/proc/cpuinfo']) {
+          try { view.set(procPath, new TextEncoder().encode(await self.readFile(procPath))); } catch { /* absent */ }
+        }
+
+        const proc: GuestProcess = {
+          pid: self.nextPid++,
+          name: path.split('/').pop() || path,
+          cmd: argv.join(' '),
+          startedAt: Date.now(),
+          state: 'running',
+        };
+        self.processes.push(proc);
+        if (self.processes.length > 32) self.processes.splice(0, self.processes.length - 32);
+
+        const t0 = Date.now();
+        let result;
+        try {
+          result = await program.run(argv, view, { stdin });
+        } catch (err) {
+          proc.state = 'exited';
+          proc.exitCode = 126;
+          proc.ms = Date.now() - t0;
+          return { stdout: '', stderr: `${proc.name}: ${(err as Error).message}\n`, exitCode: 126, wrote: false };
+        }
+
+        let wrote = false;
+        for (const changed of result.changedPaths) {
+          const data = view.get(changed);
+          if (!data) continue;
+          try {
+            await self.writeFile(changed, data);
+            wrote = true;
+          } catch { /* best effort */ }
+        }
+
+        proc.state = 'exited';
+        proc.exitCode = result.exitCode;
+        proc.ms = Date.now() - t0;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, wrote };
+      },
+
+      processes(): GuestProcess[] {
+        return self.processes;
+      },
+    };
+  }
+
+  getStats(): LinuxStats {    return {
       uptime: this._running ? Date.now() - this.startTime : 0,
       memoryTotal: this.config.memory * 1024 * 1024,
       running: this._running,
