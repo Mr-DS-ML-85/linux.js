@@ -259,7 +259,7 @@ export class ElfProgram {
   async run(
     argv: string[],
     view: Map<string, Uint8Array>,
-    opts: { stdin?: string } = {},
+    opts: { stdin?: string; env?: Record<string, string> } = {},
   ): Promise<ProgramResult> {
     let stdout = '';
     let stderr = '';
@@ -275,6 +275,7 @@ export class ElfProgram {
     const imports = this.buildImports(memRef, {
         argv: [argv[0] ?? 'program', ...argv.slice(1)],
         stdin: opts.stdin ?? '',
+        env: opts.env ?? {},
         out: (s) => { stdout += s; },
         err: (s) => { stderr += s; },
         view, open, changed,
@@ -302,6 +303,7 @@ export class ElfProgram {
   private buildImports(memRef: { m: WebAssembly.Memory | null }, ctx: {
     argv: string[];
     stdin: string;
+    env: Record<string, string>;
     out: (s: string) => void;
     err: (s: string) => void;
     view: Map<string, Uint8Array>;
@@ -345,15 +347,22 @@ export class ElfProgram {
         return 0;
       },
       environ_sizes_get: (n: number, s: number) => {
-        dv().setUint32(n, 1, true);
-        dv().setUint32(s, 10, true);
+        const pairs = Object.entries(ctx.env).map(([k, v]) => `${k}=${v}`);
+        let total = 0;
+        for (const pair of pairs) total += ctx.encoder.encode(pair).length + 1;
+        dv().setUint32(n, pairs.length, true);
+        dv().setUint32(s, total, true);
         return 0;
       },
       environ_get: (p: number, b: number) => {
-        const env = ctx.encoder.encode('PWD=/');
-        dv().setUint32(p, b, true);
-        bytes().set(env, b);
-        bytes()[b + env.length] = 0;
+        let at = b;
+        Object.entries(ctx.env).forEach(([k, v], i) => {
+          const enc = ctx.encoder.encode(`${k}=${v}`);
+          dv().setUint32(p + i * 4, at, true);
+          bytes().set(enc, at);
+          bytes()[at + enc.length] = 0;
+          at += enc.length + 1;
+        });
         return 0;
       },
       clock_time_get: (_id: number, _p: bigint, out: number) => {

@@ -1,0 +1,16 @@
+[package]
+name = "elf2wasm"
+version = "0.1.0"
+edition = "2021"
+description = "Translate ELF inside-out: unwrap a wasm payload, wrap a module into ELF, or lift a documented subset of x86-64 into WebAssembly."
+license = "MIT"
+
+[[bin]]
+name = "elf2wasm"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true

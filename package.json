@@ -48,7 +48,8 @@
     "bench": "node scripts/bench.mjs",
     "bench:json": "node scripts/bench.mjs --json",
     "clean": "rm -rf dist dist-test build lkl.wasm lkl.js lkl.worker.js",
-    "bench:elf": "node scripts/bench-elf.mjs"
+    "bench:elf": "node scripts/bench-elf.mjs",
+    "test:elf2wasm": "bash tools/elf2wasm/test.sh"
   },
   "keywords": [
     "linux",
