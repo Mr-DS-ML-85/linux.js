@@ -16,6 +16,7 @@
  */
 
 import Linux, { ExecNotSupportedError } from '../dist/index.js';
+import { readFileSync } from 'node:fs';
 
 const checks = [];
 function check(name, fn) { checks.push({ name, fn }); }
@@ -118,7 +119,19 @@ check('exec() runs the built-in userland against the real kernel', async (linux)
   if (redir.stdout !== 'hi\n') throw new Error(`redirect failed: ${JSON.stringify(redir.stdout)}`);
 
   const missing = await linux.exec('definitely_not_a_command');
-  if (missing.exitCode !== 1) throw new Error('unknown command should exit 1');
+  if (missing.exitCode !== 127) throw new Error(`unknown command should exit 127, got ${missing.exitCode}`);
+
+  // A non-builtin that exists on PATH is a program: the ELF loader runs it.
+  const bin = new Uint8Array(readFileSync(new URL('../tools/hello/prebuilt/hello.wasm', import.meta.url)));
+  await linux.writeFile('/usr/bin/hello', bin);
+  const prog = await linux.exec('hello smoke');
+  if (prog.exitCode !== 0) throw new Error(`program failed: ${prog.stderr}`);
+  if (!prog.stdout.includes('hello from a compiled binary: hello smoke')) {
+    throw new Error(`program output unexpected: ${JSON.stringify(prog.stdout)}`);
+  }
+  if (!linux.listProcesses().some((p) => p.name === 'hello' && p.state === 'exited')) {
+    throw new Error('the process table does not know about the program');
+  }
 });
 
 check('agent file tools stay inside the workdir', async (linux) => {

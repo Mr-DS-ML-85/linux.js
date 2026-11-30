@@ -32,6 +32,36 @@ export interface FsHost {
   getKernelVersion(): string;
 }
 
+/**
+ * A guest process. The kernel schedules threads; this table is our view of the
+ * userland's own processes — the shell itself plus every binary it starts
+ * through the ELF loader.
+ */
+export interface GuestProcess {
+  pid: number;
+  name: string;
+  cmd: string;
+  startedAt: number;
+  state: 'running' | 'exited';
+  exitCode?: number;
+  ms?: number;
+}
+
+/**
+ * Executes a program file. Implemented by the host with the ELF/wasm loader, so
+ * a "process" here is real code running natively, with its file syscalls going
+ * to the guest kernel.
+ */
+export interface ProgramRunner {
+  /** Resolve a bare name against PATH using the guest filesystem. */
+  resolve(name: string, pathEnv: string): Promise<string | null>;
+  /** Start it. argv[0] is the program path. */
+  run(path: string, argv: string[], stdin: string, env: Record<string, string>):
+    Promise<{ stdout: string; stderr: string; exitCode: number; wrote: boolean }>;
+  /** Processes known to this shell (for ps). */
+  processes(): GuestProcess[];
+}
+
 export interface ShellState {
   cwd: string;
   env: Record<string, string>;
@@ -141,6 +171,10 @@ export class Shell {
   private host: FsHost;
   /** Set by the host when `epkg` is available. */
   epkg?: EpkgBridge;
+  /** Set by the host to run compiled binaries (the wasm-native process model). */
+  programs?: ProgramRunner;
+  /** Next pid handed to a program the shell starts. */
+  nextPid = 100;
 
   constructor(host: FsHost, state?: Partial<ShellState>) {
     this.host = host;
@@ -478,11 +512,31 @@ export class Shell {
       }
       case 'ps': {
         const ver = this.host.getKernelVersion();
-        return ok(`  PID TTY          TIME CMD\n    1 ?        00:00:00 init\n   42 pts/0    00:00:00 sh\n   43 pts/0    00:00:00 lkl (${ver.split(' ')[2] ?? 'kernel'})\n`);
+        const rows = [
+          '  PID TTY          TIME CMD',
+          '    1 ?        00:00:00 init',
+          '   42 pts/0    00:00:00 sh (js userland)',
+          `   43 ?        00:00:00 lkl (${ver.split(' ')[2] || 'kernel'})`,
+        ];
+        const all = args.includes('-e') || args.includes('-A') || args.includes('aux');
+        for (const p of this.programs?.processes() ?? []) {
+          if (!all && p.state === 'exited') continue;
+          const time = p.state === 'exited'
+            ? `00:00:00 [${p.name}]`
+            : String(Math.round((p.ms ?? 0) / 10)).padStart(8);
+          rows.push(`${String(p.pid).padStart(6)} pts/0    ${time} ${p.cmd}`);
+        }
+        return ok(rows.join('\n') + '\n');
       }
       case 'which': {
         if (!args.length) return bad('missing operand');
-        return { stdout: BUILTINS.includes(args[0]) ? `${args[0]}: built-in\n` : '', stderr: '', exitCode: BUILTINS.includes(args[0]) ? 0 : 1, wrote: false };
+        const target = args[0];
+        if (BUILTINS.includes(target)) return ok(`${target}: built-in\n`);
+        if (this.programs) {
+          const found = await this.programs.resolve(target, this.state.env.PATH || '/usr/bin:/bin');
+          if (found) return ok(found + '\n');
+        }
+        return { stdout: '', stderr: '', exitCode: 1, wrote: false };
       }
       case 'exit': {
         this.state.exited = true;
@@ -549,8 +603,25 @@ export class Shell {
       }
       case 'clear': return ok('');
       default:
-        return bad('command not found (see help)');
+        break;   // not a built-in: fall through and try it as a program
     }
+
+    // ── wasm-native process model ────────────────────────────────────
+    // A non-builtin name is a *program*: resolve it on PATH, load the ELF /
+    // wasm container and run it natively, with its syscalls hitting the guest
+    // kernel. 127 is reserved for "no such program".
+    if (this.programs) {
+      const direct = resolvePath(name, cwd);
+      const path = name.includes('/')
+        ? ((await this.host.exists(direct)) ? direct : null)
+        : await this.programs.resolve(name, this.state.env.PATH || '/usr/bin:/bin');
+      if (!path) {
+        return { stdout: '', stderr: `${name}: command not found (not built-in, not on PATH)\n`, exitCode: 127, wrote: false };
+      }
+      const r = await this.programs.run(path, [name, ...args], stdin, this.state.env);
+      return { stdout: r.stdout, stderr: r.stderr, exitCode: r.exitCode, wrote: r.wrote };
+    }
+    return bad('command not found (see help)');
   }
 }
 

@@ -162,7 +162,7 @@ test('exec() runs the built-in userland over the kernel VFS', async () => {
   assert.match(ls.stdout, /hostname/);
 
   const denied = await linux.exec('definitely_not_a_command');
-  assert.equal(denied.exitCode, 1);
+  assert.equal(denied.exitCode, 127, 'not found is 127, as a shell should say');
   assert.match(denied.stderr, /command not found/);
 
   const and = await linux.exec('true && echo yes');

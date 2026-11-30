@@ -7,10 +7,12 @@
 
 import type { LinuxConfig, ExecResult, DirEntry, LinuxStats } from './types.js';
 import { LklAdapter } from './lkl-adapter.js';
+import { WorkerAdapter } from './worker-adapter.js';
 import { buildAgent, type AgentConfig, type AgentSandbox } from './agent.js';
-import { SnapshotNotSupportedError, type SnapshotV1 } from './snapshot.js';
+import type { SnapshotV1 } from './snapshot.js';
 import { Shell } from './userland.js';
-import type { ShellState } from './userland.js';
+import type { ShellState, GuestProcess, ProgramRunner } from './userland.js';
+import { ElfProgram, prefetchView } from './elfloader.js';
 
 /** Structural view of the kernel handle the built-in userland drives. */
 type FsHostLike = import('./userland.js').FsHost;
@@ -47,6 +49,9 @@ export class Linux {
   private _kernelVersion?: string;
   /** Kernel console output captured so far (see {@link kernelLog}). */
   private consoleLog = '';
+  /** Guest processes started by the built-in shell (the wasm-native model). */
+  private processes: GuestProcess[] = [];
+  private nextPid = 100;
 
   private constructor(adapter: LklAdapter, config: LinuxConfig & typeof DEFAULTS) {
     this.adapter = adapter;
@@ -65,17 +70,23 @@ export class Linux {
     const cfg = { ...DEFAULTS, ...config };
     const memoryMb = Math.max(MIN_MEM_MB, Math.min(cfg.memory, MAX_MEM_MB));
 
-    const adapter = (config as LinuxInternalConfig).__adapter ?? new LklAdapter();
+    const injected = (config as LinuxInternalConfig).__adapter;
+    // `worker: true` boots the kernel — module, heap and its pthread workers —
+    // inside a dedicated Worker, so the calling thread never blocks.
+    const adapter: LklAdapter = injected
+      ?? (cfg.worker
+        ? (new WorkerAdapter({ createWorker: cfg.createWorker, callTimeout: cfg.bootTimeout }) as unknown as LklAdapter)
+        : new LklAdapter());
     const linux = new Linux(adapter, cfg);
 
     try {
       const wasmSource = typeof cfg.wasmBinary === 'string' ? cfg.wasmBinary : undefined;
       await adapter.load(wasmSource);
-      adapter.boot(memoryMb, cfg.kernelCmdline, cfg.debug === true);
+      await adapter.boot(memoryMb, cfg.kernelCmdline, cfg.debug === true);
       linux.captureConsole();
     } catch (err) {
       cfg.onCrash?.(err as Error);
-      try { adapter.shutdown(); } catch { /* ignore */ }
+      try { await adapter.shutdown(); } catch { /* ignore */ }
       throw err;
     }
 
@@ -83,7 +94,7 @@ export class Linux {
     linux._running = true;
 
     try {
-      linux._kernelVersion = adapter.getKernelVersion();
+      linux._kernelVersion = (await adapter.getKernelVersion()) ?? linux._kernelVersion;
     } catch { /* /proc not mounted yet — ignore */ }
 
     cfg.onReady?.();
@@ -140,6 +151,7 @@ export class Linux {
     this.assertRunning();
     if (!this.shell || state) {
       this.shell = new Shell(this as unknown as FsHostLike, state ?? { cwd: '/', env: {} });
+      this.shell.programs = this.programRunner();
     }
     return this.shell;
   }
@@ -164,9 +176,9 @@ export class Linux {
     try {
       const dir = path.substring(0, path.lastIndexOf('/'));
       if (dir && !(await this.exists(dir))) {
-        this.adapter.mkdir(dir);
+        await this.adapter.mkdir(dir);
       }
-      this.adapter.writeFile(path, content);
+      await this.adapter.writeFile(path, content);
       return ok(startTime);
     } catch (err) {
       return fail(startTime, err as Error);
@@ -175,29 +187,29 @@ export class Linux {
 
   async readFile(path: string): Promise<string> {
     this.assertRunning();
-    return this.adapter.readTextFile(path);
+    return await this.adapter.readTextFile(path);
   }
 
   async readBinary(path: string): Promise<Uint8Array> {
     this.assertRunning();
-    return this.adapter.readFile(path);
+    return await this.adapter.readFile(path);
   }
 
   /** Stat a path through the kernel. Resolves to null if it does not exist. */
   async stat(path: string): Promise<{ mode: number; size: number; isDirectory: boolean } | null> {
     this.assertRunning();
-    const st = this.adapter.stat(path);
+    const st = await this.adapter.stat(path);
     if (!st) return null;
     return { ...st, isDirectory: (st.mode & 0o170000) === 0o040000 };
   }
 
   async readdir(path: string): Promise<DirEntry[]> {
     this.assertRunning();
-    const names = this.adapter.readdir(path);
+    const names = await this.adapter.readdir(path);
     const out: DirEntry[] = [];
     for (const name of names) {
       const full = path === '/' ? `/${name}` : `${path}/${name}`;
-      const st = this.adapter.stat(full);
+      const st = await this.adapter.stat(full);
       out.push({
         name,
         isDirectory: st ? (st.mode & 0o170000) === 0o040000 : false,
@@ -210,14 +222,14 @@ export class Linux {
 
   async exists(path: string): Promise<boolean> {
     this.assertRunning();
-    return this.adapter.stat(path) !== null;
+    return (await this.adapter.stat(path)) !== null;
   }
 
   async rm(path: string, recursive = false): Promise<ExecResult> {
     this.assertRunning();
     const startTime = Date.now();
     try {
-      this.adapter.rm(path, recursive);
+      await this.adapter.rm(path, recursive);
       return ok(startTime);
     } catch (err) {
       return fail(startTime, err as Error);
@@ -228,7 +240,7 @@ export class Linux {
     this.assertRunning();
     const startTime = Date.now();
     try {
-      this.adapter.mkdir(path);
+      await this.adapter.mkdir(path);
       return ok(startTime);
     } catch (err) {
       return fail(startTime, err as Error);
@@ -243,7 +255,7 @@ export class Linux {
     this.assertRunning();
     const startTime = Date.now();
     try {
-      this.copyPath(src, dest, recursive);
+      await this.copyPath(src, dest, recursive);
       return ok(startTime);
     } catch (err) {
       return fail(startTime, err as Error);
@@ -251,13 +263,13 @@ export class Linux {
   }
 
   /**
-   * Is `command` resolvable on the guest PATH? Always false in this build:
-   * there is no guest userland to run.
+   * Is `command` runnable — a built-in, or a program installed on the guest PATH?
    */
   async which(command: string): Promise<boolean> {
     this.assertRunning();
     const { BUILTINS } = await import('./userland.js');
-    return BUILTINS.includes(command);
+    if (BUILTINS.includes(command)) return true;
+    return (await this.programRunner().resolve(command, '/usr/bin:/bin')) !== null;
   }
 
   /**
@@ -282,26 +294,107 @@ export class Linux {
     return this._kernelVersion || 'unknown';
   }
 
-  getStats(): LinuxStats {
+  /** Processes the built-in shell has started (running and recently exited). */
+  listProcesses(): GuestProcess[] {
+    return this.processes.map((p) => ({ ...p }));
+  }
+
+  /**
+   * The wasm-native process model: a name that is not a built-in is looked up on
+   * PATH and executed with the ELF/wasm loader. The program's file syscalls are
+   * served from this kernel's real filesystem (a bounded view is taken before it
+   * starts) and anything it writes is committed back afterwards.
+   */
+  private programRunner(): ProgramRunner {
+    const self = this;
+    const VIEW_MAX = 8 * 1024 * 1024;
     return {
+      async resolve(name: string, pathEnv: string): Promise<string | null> {
+        for (const dir of pathEnv.split(':')) {
+          if (!dir) continue;
+          const candidate = `${dir === '/' ? '' : dir}/${name}`;
+          try {
+            const st = await self.stat(candidate);
+            if (st && !st.isDirectory) return candidate;
+          } catch { /* keep looking */ }
+        }
+        return null;
+      },
+
+      async run(path: string, argv: string[], stdin: string, _env: Record<string, string>) {
+        const program = ElfProgram.parse(await self.readBinary(path));
+        const view = await prefetchView(
+          async (dir) => (await self.readdir(dir)).map((e) => ({ name: e.name, isDirectory: e.isDirectory })),
+          (file) => self.readBinary(file),
+          VIEW_MAX,
+        );
+        // procfs is synthesised per run, so hand the program live values.
+        for (const procPath of ['/proc/version', '/proc/uptime', '/proc/cpuinfo']) {
+          try { view.set(procPath, new TextEncoder().encode(await self.readFile(procPath))); } catch { /* absent */ }
+        }
+
+        const proc: GuestProcess = {
+          pid: self.nextPid++,
+          name: path.split('/').pop() || path,
+          cmd: argv.join(' '),
+          startedAt: Date.now(),
+          state: 'running',
+        };
+        self.processes.push(proc);
+        if (self.processes.length > 32) self.processes.splice(0, self.processes.length - 32);
+
+        const t0 = Date.now();
+        let result;
+        try {
+          result = await program.run(argv, view, { stdin });
+        } catch (err) {
+          proc.state = 'exited';
+          proc.exitCode = 126;
+          proc.ms = Date.now() - t0;
+          return { stdout: '', stderr: `${proc.name}: ${(err as Error).message}\n`, exitCode: 126, wrote: false };
+        }
+
+        let wrote = false;
+        for (const changed of result.changedPaths) {
+          const data = view.get(changed);
+          if (!data) continue;
+          try {
+            await self.writeFile(changed, data);
+            wrote = true;
+          } catch { /* best effort */ }
+        }
+
+        proc.state = 'exited';
+        proc.exitCode = result.exitCode;
+        proc.ms = Date.now() - t0;
+        return { stdout: result.stdout, stderr: result.stderr, exitCode: result.exitCode, wrote };
+      },
+
+      processes(): GuestProcess[] {
+        return self.processes;
+      },
+    };
+  }
+
+  getStats(): LinuxStats {    return {
       uptime: this._running ? Date.now() - this.startTime : 0,
       memoryTotal: this.config.memory * 1024 * 1024,
       running: this._running,
       commandsExecuted: this.cmdCount,
       kernelVersion: this._kernelVersion,
-      hostThreads: this._running ? this.adapter.hostThreads?.() : undefined,
+      hostThreads: this._running ? this.syncHostThreads() : undefined,
     };
   }
 
   async shutdown(): Promise<void> {
     if (!this._running) return;
     this._running = false;
-    this.adapter.shutdown();
+    await this.adapter.shutdown();
   }
 
   async kill(): Promise<void> {
     this._running = false;
-    this.adapter.shutdown();
+    await this.adapter.shutdown();
   }
 
   // ─── Agent sandbox ──────────────────────────────────────────────────
@@ -318,22 +411,103 @@ export class Linux {
   // ─── Snapshot / restore ─────────────────────────────────────────────
 
   /**
-   * Capture a snapshot for sub-100ms cold starts.
-   * Not yet supported by upstream LKL; throws {@link SnapshotNotSupportedError}.
+   * Capture the guest filesystem (and boot parameters) into a restorable blob.
+   *
+   * This is a **state** snapshot: every file the guest wrote comes back on
+   * {@link Linux.restore}. It is not a process checkpoint — freezing running
+   * processes needs an LKL checkpoint hook, which does not exist yet, so
+   * `state` is empty and `supportsCheckpoint` is false rather than lying.
+   *
+   * @param opts.includeBytes cap the captured payload (default 64 MB).
+   * @param opts.exclude extra path prefixes to skip.
    */
-  async snapshot(): Promise<SnapshotV1> {
-    throw new SnapshotNotSupportedError();
+  async snapshot(opts: { maxBytes?: number; exclude?: string[] } = {}): Promise<SnapshotV1> {
+    this.assertRunning();
+    const maxBytes = opts.maxBytes ?? 64 * 1024 * 1024;
+    const skip = ['/proc', '/sys', '/dev', ...(opts.exclude ?? [])];
+    const files: SnapshotV1['filesystem'] = [];
+    const directories: string[] = [];
+    let budget = maxBytes;
+
+    const walk = async (dir: string): Promise<void> => {
+      if (skip.some((s) => dir === s || dir.startsWith(s + '/'))) return;
+      let entries: DirEntry[] = [];
+      try { entries = await this.readdir(dir); } catch { return; }
+      for (const entry of entries) {
+        const full = dir === '/' ? `/${entry.name}` : `${dir}/${entry.name}`;
+        if (entry.isDirectory) {
+          directories.push(full);
+          await walk(full);
+        } else if (budget > 0) {
+          try {
+            const data = await this.readBinary(full);
+            files.push({ path: full, data, mode: entry.mode });
+            budget -= data.length;
+          } catch { /* virtual or unreadable file — leave it out */ }
+        }
+      }
+    };
+    await walk('/');
+
+    return {
+      version: 1,
+      createdAt: new Date().toISOString(),
+      kernelCmdline: this.config.kernelCmdline ?? '',
+      memoryMb: this.config.memory,
+      kernelVersion: this.getKernelVersion(),
+      memory: new Uint8Array(0),
+      state: new Uint8Array(0),
+      filesystem: files,
+      directories,
+      supportsCheckpoint: false,
+    };
   }
 
   /**
-   * Restore from a snapshot produced by {@link snapshot}.
-   * Not yet supported by upstream LKL; throws {@link SnapshotNotSupportedError}.
+   * Boot a fresh kernel and replay a snapshot's filesystem into it.
+   *
+   * @param snapshot a value from {@link Linux.snapshot} (inline or deserialized).
    */
-  static async restore(_snapshot: SnapshotV1, _config?: LinuxConfig): Promise<Linux> {
-    throw new SnapshotNotSupportedError();
+  static async restore(snapshot: SnapshotV1, config: LinuxConfig = {}): Promise<Linux> {
+    const linux = await Linux.create({
+      ...config,
+      memory: config.memory ?? snapshot.memoryMb ?? undefined,
+      kernelCmdline: config.kernelCmdline ?? snapshot.kernelCmdline ?? undefined,
+    });
+
+    try {
+      for (const dir of snapshot.directories ?? []) {
+        try { await linux.mkdir(dir); } catch { /* already there */ }
+      }
+      for (const file of snapshot.filesystem ?? []) {
+        const parent = file.path.slice(0, file.path.lastIndexOf('/')) || '/';
+        try { await linux.mkdir(parent); } catch { /* exists */ }
+        await linux.writeFile(file.path, file.data);
+      }
+    } catch (err) {
+      await linux.shutdown();
+      throw err;
+    }
+    return linux;
   }
 
   // ─── Internals ───────────────────────────────────────────────────────
+
+  /**
+   * Thread counts, read synchronously. A worker-backed adapter returns the last
+   * value it fetched rather than a pending promise.
+   */
+  private syncHostThreads(): { live: number; peak: number } | undefined {
+    const a = this.adapter as unknown as {
+      hostThreadsSync?: () => { live: number; peak: number } | undefined;
+      hostThreads?: () => unknown;
+    };
+    if (a.hostThreadsSync) return a.hostThreadsSync();
+    const direct = a.hostThreads?.();
+    return direct && typeof direct === 'object' && !('then' in (direct as object))
+      ? (direct as { live: number; peak: number })
+      : undefined;
+  }
 
   private assertRunning(): void {
     if (!this._running) {
@@ -350,18 +524,18 @@ export class Linux {
     }
   }
 
-  private copyPath(src: string, dest: string, recursive: boolean): void {
-    const st = this.adapter.stat(src);
+  private async copyPath(src: string, dest: string, recursive: boolean): Promise<void> {
+    const st = await this.adapter.stat(src);
     if (!st) throw new Error(`cp: '${src}': No such file or directory`);
     if ((st.mode & 0o170000) === 0o040000) {
       if (!recursive) throw new Error(`cp: -r not specified; omitting directory '${src}'`);
-      this.adapter.mkdir(dest);
-      for (const name of this.adapter.readdir(src)) {
-        this.copyPath(joinPath(src, name), joinPath(dest, name), true);
+      await this.adapter.mkdir(dest);
+      for (const name of await this.adapter.readdir(src)) {
+        await this.copyPath(joinPath(src, name), joinPath(dest, name), true);
       }
       return;
     }
-    this.adapter.writeFile(dest, this.adapter.readFile(src));
+    await this.adapter.writeFile(dest, await this.adapter.readFile(src));
   }
 }
 
