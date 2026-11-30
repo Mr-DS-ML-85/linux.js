@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 
 import { Linux, type LinuxInternalConfig } from '../linux.js';
 import type { LklAdapter } from '../lkl-adapter.js';
-import { ExecNotSupportedError } from '../errors.js';
+
 
 /** Drop-in stub that imitates an init shell with sentinel echo. */
 class StubAdapter {
@@ -149,10 +149,40 @@ test('create resolves in library mode and captures the kernel log', async () => 
   await linux.shutdown();
 });
 
-test('exec rejects with ExecNotSupportedError and which() is false', async () => {
+test('exec() runs the built-in userland over the kernel VFS', async () => {
+  const { linux, stub } = await bootWithStub();
+  stub.dirs.add('/etc');
+  stub.files.set('/etc/hostname', new TextEncoder().encode('stubhost\n'));
+
+  const cat = await linux.exec('cat /etc/hostname');
+  assert.equal(cat.exitCode, 0);
+  assert.equal(cat.stdout, 'stubhost\n');
+
+  const ls = await linux.exec('ls /etc');
+  assert.match(ls.stdout, /hostname/);
+
+  const denied = await linux.exec('definitely_not_a_command');
+  assert.equal(denied.exitCode, 1);
+  assert.match(denied.stderr, /command not found/);
+
+  const and = await linux.exec('true && echo yes');
+  assert.equal(and.stdout, 'yes\n');
+  const shortCircuit = await linux.exec('false && echo no');
+  assert.equal(shortCircuit.stdout, '');
+
+  assert.equal(await linux.which('cat'), true);
+  assert.equal(await linux.which('nope'), false);
+  await linux.shutdown();
+});
+
+test('exec() keeps cwd across calls and supports session state', async () => {
   const { linux } = await bootWithStub();
-  await assert.rejects(() => linux.exec('true'), ExecNotSupportedError);
-  assert.equal(await linux.which('sh'), false);
+  await linux.exec('cd /tmp');
+  assert.equal((await linux.exec('pwd')).stdout, '/tmp\n');
+  const shell = linux.shellSession();
+  assert.equal(shell.state.cwd, '/tmp');
+  await shell.run('cd /');
+  assert.equal((await linux.exec('pwd')).stdout, '/\n');
   await linux.shutdown();
 });
 

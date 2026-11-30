@@ -1,7 +1,7 @@
 {
   "name": "linux.js",
   "version": "0.4.0",
-  "description": "Run the real Linux kernel anywhere WebAssembly runs — browsers, serverless, edge, and Node.js — via LKL compiled to WASM.",
+  "description": "Run the real Linux kernel anywhere WebAssembly runs \u2014 browsers, serverless, edge, and Node.js \u2014 via LKL compiled to WASM.",
   "repository": {
     "type": "git",
     "url": "https://github.com/linux-js/linux.js.git"
@@ -47,7 +47,8 @@
     "smoke": "node scripts/smoke.mjs",
     "bench": "node scripts/bench.mjs",
     "bench:json": "node scripts/bench.mjs --json",
-    "clean": "rm -rf dist dist-test build lkl.wasm lkl.js lkl.worker.js"
+    "clean": "rm -rf dist dist-test build lkl.wasm lkl.js lkl.worker.js",
+    "bench:elf": "node scripts/bench-elf.mjs"
   },
   "keywords": [
     "linux",

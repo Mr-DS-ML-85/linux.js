@@ -9,7 +9,11 @@ import type { LinuxConfig, ExecResult, DirEntry, LinuxStats } from './types.js';
 import { LklAdapter } from './lkl-adapter.js';
 import { buildAgent, type AgentConfig, type AgentSandbox } from './agent.js';
 import { SnapshotNotSupportedError, type SnapshotV1 } from './snapshot.js';
-import { ExecNotSupportedError } from './errors.js';
+import { Shell } from './userland.js';
+import type { ShellState } from './userland.js';
+
+/** Structural view of the kernel handle the built-in userland drives. */
+type FsHostLike = import('./userland.js').FsHost;
 
 /**
  * Internal injection hook for tests. Not part of the public API.
@@ -32,6 +36,9 @@ const MAX_MEM_MB = 4096;
 
 /** A running Linux instance backed by the real Linux kernel inside WASM. */
 export class Linux {
+  /** Reusable userland shell (cwd/env persist between exec calls). */
+  private shell?: Shell;
+
   private adapter: LklAdapter;
   private config: LinuxConfig & typeof DEFAULTS;
   private startTime = 0;
@@ -90,9 +97,63 @@ export class Linux {
    * userland, so this always rejects with {@link ExecNotSupportedError}.
    * The signature is kept so callers can feature-detect.
    */
-  async exec(_command: string, _timeout?: number): Promise<ExecResult> {
+  async exec(command: string, timeout?: number): Promise<ExecResult> {
     this.assertRunning();
-    throw new ExecNotSupportedError('exec()');
+    const startTime = Date.now();
+    const work = this.shellSession().run(command);
+    if (!timeout || timeout <= 0) {
+      const r = await work;
+      return {
+        stdout: r.stdout,
+        stderr: r.stderr,
+        exitCode: r.exitCode,
+        timedOut: false,
+        duration: Date.now() - startTime,
+      };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), timeout);
+    });
+    try {
+      const raced = await Promise.race([work, timeoutPromise]);
+      if (raced === 'timeout') {
+        return { stdout: '', stderr: `timed out after ${timeout} ms\n`, exitCode: -1, timedOut: true, duration: Date.now() - startTime };
+      }
+      return {
+        stdout: raced.stdout,
+        stderr: raced.stderr,
+        exitCode: raced.exitCode,
+        timedOut: false,
+        duration: Date.now() - startTime,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * A persistent shell session: cwd and environment survive between calls, the
+   * way an interactive login shell keeps them.
+   */
+  shellSession(state?: Partial<ShellState>): Shell {
+    this.assertRunning();
+    if (!this.shell || state) {
+      this.shell = new Shell(this as unknown as FsHostLike, state ?? { cwd: '/', env: {} });
+    }
+    return this.shell;
+  }
+
+  /**
+   * Stream a command's output in line-sized chunks. The userland runs to
+   * completion first (kernel syscalls cannot be pre-empted), then lines are
+   * yielded so callers never have to hold the whole result themselves.
+   */
+  async *stream(command: string, opts: { timeout?: number } = {}): AsyncIterableIterator<string> {
+    const r = await this.exec(command, opts.timeout);
+    if (r.stderr) yield r.stderr;
+    const lines = r.stdout.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    for (const line of lines) yield line;
   }
 
   /** Write a file via direct kernel syscalls (no shell roundtrip). */
@@ -193,9 +254,10 @@ export class Linux {
    * Is `command` resolvable on the guest PATH? Always false in this build:
    * there is no guest userland to run.
    */
-  async which(_command: string): Promise<boolean> {
+  async which(command: string): Promise<boolean> {
     this.assertRunning();
-    return false;
+    const { BUILTINS } = await import('./userland.js');
+    return BUILTINS.includes(command);
   }
 
   /**

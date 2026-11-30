@@ -22,10 +22,14 @@ linux.js compiles the **real Linux kernel** — via [LKL](https://github.com/lkl
 
 No x86 emulation. No fake VFS. No Docker on the server.
 
-> **Status: library mode.** The kernel boots and every filesystem API goes
-> through real kernel syscalls. There is **no guest userland** yet, so
-> `exec()`, `agent.run()`, `stream()` and `session()` reject with
-> `ExecNotSupportedError`. See [What works](#what-works-today).
+> **Status: kernel + built-in userland.** The kernel boots and every filesystem
+> API goes through real kernel syscalls. `exec()`, `stream()`, `session()` and
+> `agent.run()` all work: they run the built-in JavaScript userland
+> (`src/userland.ts`), which performs every file operation through the same
+> `lkl_sys_*` syscalls — `cat /proc/meminfo | grep MemTotal`, `ls -la /`,
+> `cp -r`, `echo hi > /tmp/x`, `&&` chains included. Guest **ELF binaries** are
+> still not executable (that needs a wasm-native process model in the kernel).
+> See [What works](#what-works-today).
 
 ---
 
@@ -71,6 +75,79 @@ This is built **for AI-agent workloads**. Every browser tab becomes a sandbox; y
 
 ---
 
+## Compiled binaries, without a VM
+
+A program runs here when its **code is WebAssembly** — the browser's engine
+executes that natively, so no CPU is emulated and no VM is involved. The loader
+reads a genuine ELF container (headers, program headers, sections, machine type),
+finds the executable payload, and serves the program's file syscalls from the
+live kernel.
+
+```ts
+import { ElfProgram, parseElf } from 'linux.js';
+
+const bytes = new Uint8Array(await (await fetch('/tools/hello.wasm')).arrayBuffer());
+
+parseElf(bytes);
+// { kind: 'wasm', machineName: 'wasm32 (bare module)', runnable: true, payloadSize: 63966 }
+
+const program = ElfProgram.parse(bytes);
+const r = await program.run(['hello', 'world'], view);
+// hello from a compiled binary: hello world
+// /etc/os-release: NAME="linux.js" | VERSION="0.4.0" | ID=linuxjs
+// exit 0 · changed: /tmp/out.txt
+```
+
+An **x86-64 ELF is described, not faked**:
+
+```ts
+parseElf(x86Bytes);
+// { kind: 'elf', machineName: 'x86-64', runnable: false,
+//   notes: ['x86-64 machine code cannot execute here: its instructions are not wasm. …'] }
+```
+
+That boundary is the point. Running x86 needs an instruction translator — a VM.
+Running wasm needs nothing extra, because it is already machine code.
+
+| | classic emulator / VM | linux.js ELF loader |
+|---|---|---|
+| who executes the machine code | JS re-implementation of a CPU | the engine's own wasm compiler |
+| per-instruction dispatch | yes | none |
+| syscalls | trap → emulated kernel | real syscall → real Linux (LKL) |
+| filesystem | virtual, JS-side | real VFS: inodes, page cache, procfs |
+
+A 62 KB compiled tool boots and finishes in **0.16 ms (p50)**; kernel boot is
+**311 ms** once per session. Full measurements, flowcharts and phase breakdowns:
+**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+### Toolchain support
+
+| language | wasm binary available | runs here |
+|---|---|---|
+| Rust (`wasm32-wasip1`) | yes, `cargo build` | ✅ |
+| C / C++ (wasi-sdk `clang`) | yes | ✅ |
+| Python (CPython wasm / Pyodide) | yes | ✅ |
+| Ruby (`ruby.wasm`) | yes | ✅ |
+| gcc, perl | no wasm port exists | ❌ (the loader says so) |
+
+### epkg — install with integrity, then run
+
+```bash
+epkg update                       # load the registry (inline JSON or a URL)
+epkg search python                 # available packages
+epkg install hello                # download → size check → sha256 check → install
+hello                             # executes natively through the ELF loader
+epkg list                         # manifest at /var/lib/pkg/installed.json
+epkg remove hello
+```
+
+The size and SHA-256 in the manifest are enforced **before** anything is written,
+so a tampered or truncated payload never lands on the filesystem. Packages
+declare `runtime: 'wasi'` (executable) or `'data'` (stored, and honest about not
+being runnable).
+
+---
+
 ## AI-agent API
 
 ```ts
@@ -88,10 +165,9 @@ const reply = await agent.handleToolCall('write_file', { path: 'out.md', content
 The schemas are OpenAI / Anthropic function-calling shaped. `handleToolCall`
 returns text for the model (errors as `error: …`, so the model can recover).
 
-`agent.run()` / `stream()` / `session()` / `toolDefinition()` keep their
-signatures but reject with `ExecNotSupportedError` until a guest userland
-exists — advertising a shell tool a model can never use would only produce
-failing calls. Allow/deny-list checks still run first.
+`agent.run()` / `stream()` / `session()` / `toolDefinition()` all work: they
+drive the built-in userland over the real kernel VFS. Allow/deny-list checks
+still run first, and guest ELF binaries remain out of reach.
 
 ---
 
@@ -127,7 +203,8 @@ The kernel-side virtio-net wiring lights up once the networking build of `lkl.wa
 | `linux.readdir / stat / exists / mkdir / rm / cp` | Filesystem ops (`cp`/`rm` support recursion). |
 | `linux.getKernelVersion / getStats / kernelLog` | Introspection (`getStats().hostThreads` = live/peak host threads). |
 | `linux.agent(config)` | Sandboxed agent surface (see above). |
-| `linux.exec(cmd)` / `which(cmd)` | No userland: `exec` rejects with `ExecNotSupportedError`, `which` is `false`. |
+| `linux.exec(cmd)` / `which(cmd)` | Runs the built-in userland (30 commands, pipes, redirects) over real kernel syscalls; `which` knows them. |
+| `linux.stream(cmd)` / `linux.shellSession()` | Line-chunked output; a shell whose cwd/env persist between calls. |
 | `linux.shutdown / kill` | Lifecycle (halts the kernel and joins its threads). |
 | `linux.snapshot()` / `Linux.restore(snap)` | API stable; throws `SnapshotNotSupportedError` until LKL exposes a checkpoint hook. |
 
@@ -179,20 +256,26 @@ backtraces for WARN/BUG. See [`patches/README.md`](patches/README.md).
 
 ### What works today
 
-**Working:** the kernel boots (~0.4–0.6 s on a laptop), runs every initcall,
-and mounts procfs, sysfs, devtmpfs and tmpfs. All file APIs (`writeFile`,
+**Working:** the kernel boots (~0.35 s on a laptop), runs every initcall, and
+mounts procfs, sysfs, devtmpfs and tmpfs. All file APIs (`writeFile`,
 `readFile`, `readBinary`, `stat`, `readdir`, `mkdir`, `rm`, `cp`) are real
-kernel syscalls with no size limits. Kernel panics surface as
-`KernelPanicError` instead of hanging; WARN/BUG splats carry wasm stack traces
-in `kernelLog()`. Shutdown halts the kernel and joins its threads.
+kernel syscalls with no size limits. `exec()`, `stream()`, `session()` and
+`agent.run()` execute the built-in userland — 30 commands (`ls cat cp mv rm
+mkdir touch stat find wc head tail grep echo env export uname df free ps mount
+date id whoami hostname which pwd cd printf help`) with pipes, `>` / `>>`
+redirection, `&&` / `;` sequencing and `$(...)` substitution, each of them
+driving the real VFS. Kernel panics surface as `KernelPanicError` instead of
+hanging; WARN/BUG splats carry wasm stack traces in `kernelLog()`. Shutdown
+halts the kernel and joins its threads.
 
-**Not yet:** there is no guest userland, so `exec()` and the agent's shell
-surfaces reject with `ExecNotSupportedError`. LKL's binfmt only intercepts
-`/init` to finish boot, and the kernel cannot load WebAssembly programs; a
-userland needs a wasm-native process model (or a separate wasm32 ELF
-toolchain plus loader). The root filesystem is an in-memory ramfs — nothing
-persists across instances, and there is no block device yet (ext4 is compiled
-in, but needs a disk to mount).
+**Not yet:** guest **ELF binaries** cannot be executed — LKL's `binfmt_elf`
+would map wasm bytecode as text, so `./program`, `/bin/sh script.sh` and
+`npm test` inside the sandbox need a wasm-native process model in the kernel (a
+custom `binfmt_wasm` loader plus a process abstraction). `snapshot()` /
+`restore()` still need a deterministic kernel checkpoint from upstream; the
+filesystem itself can already be serialised through the file APIs. The root
+filesystem is an in-memory ramfs — nothing persists across instances, and there
+is no block device yet (ext4 is compiled in, but needs a disk to mount).
 
 **Threading note:** `Linux.create()` calls into the kernel synchronously, so
 boot blocks the calling JS thread for the boot duration. In browsers, run it in
