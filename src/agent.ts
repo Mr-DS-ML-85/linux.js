@@ -16,13 +16,13 @@
  * ```
  *
  * `run` / `stream` / `session` keep their signatures but reject with
- * ExecNotSupportedError: this build has no guest userland (see errors.ts).
+ * the built-in userland (src/userland.ts), which does every file operation
+ * through real kernel syscalls.
  *
  * License: MIT.
  */
 
 import type { Linux } from './linux.js';
-import { ExecNotSupportedError } from './errors.js';
 
 /** An LLM function-calling tool schema (OpenAI / Anthropic shaped). */
 export interface ToolDefinition {
@@ -237,14 +237,30 @@ export class AgentSandbox {
   }
 
   /**
-   * Function-call schema for a shell tool (OpenAI / Anthropic format).
+   * Function-call schema for the shell tool (OpenAI / Anthropic format).
    *
-   * Throws {@link ExecNotSupportedError}: this build has no guest userland,
-   * so advertising a shell tool to a model would only produce failing
-   * calls. Use {@link fileToolDefinitions} + {@link handleToolCall}.
+   * The command runs in the built-in userland over the real kernel VFS; guest
+   * ELF binaries are not executable, so the description says exactly which
+   * commands exist. {@link fileToolDefinitions} + {@link handleToolCall} remain
+   * available for narrower, path-scoped tools.
    */
   toolDefinition(): ToolDefinition {
-    throw new ExecNotSupportedError('the linux_shell tool');
+    return {
+      name: 'run_shell',
+      description:
+        'Run a shell command in the sandbox. The built-in userland implements ls, cat, cp, mv, rm, '
+        + 'mkdir, touch, stat, find, wc, head, tail, grep, echo, env, export, uname, df, free, ps, '
+        + 'mount, date, id, whoami, hostname, which, pwd, cd — over the real kernel VFS, with pipes, '
+        + 'redirection and && sequencing. Guest ELF binaries cannot be executed.',
+      input_schema: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command line to execute.' },
+          cwd: { type: 'string', description: `Working directory (defaults to ${this.cfg.workdir}).` },
+        },
+        required: ['command'],
+      },
+    };
   }
 
   /**

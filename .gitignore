@@ -9,3 +9,6 @@ bios/
 lkl.wasm
 lkl.js
 lkl.worker.js
+
+# rust tool build output
+tools/hello/target/

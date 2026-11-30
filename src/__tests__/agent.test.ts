@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 
 import { Linux, type LinuxInternalConfig } from '../linux.js';
 import type { LklAdapter } from '../lkl-adapter.js';
-import { ExecNotSupportedError } from '../errors.js';
+
 
 class StubAdapter {
   initialized = false;
@@ -142,8 +142,9 @@ async function bootWithStub(): Promise<{ linux: Linux; stub: StubAdapter }> {
 test('agent.run() checks the allowlist before anything else', async () => {
   const { linux } = await bootWithStub();
   const agent = linux.agent({ allowedCommands: ['echo', 'cat'] });
-  // Allowed by policy, but there is no guest userland to run it.
-  await assert.rejects(() => agent.run('echo hi'), ExecNotSupportedError);
+  // Allowed by policy and runnable by the built-in userland.
+  const echoed = await agent.run('echo hi');
+  assert.equal(echoed.stdout.trim(), 'hi');
   await assert.rejects(() => agent.run('python script.py'), /not in the allowlist/);
   await linux.shutdown();
 });
@@ -156,14 +157,21 @@ test('agent.run() honors the denylist even without an allowlist', async () => {
   await linux.shutdown();
 });
 
-test('shell surfaces reject with ExecNotSupportedError', async () => {
-  const { linux } = await bootWithStub();
-  const agent = linux.agent({ workdir: '/workspace' });
+test('shell surfaces work: session, stream and toolDefinition', async () => {
+  const { linux, stub } = await bootWithStub();
+  stub.files.set('/tmp/a.txt', new TextEncoder().encode('hello'));
+  const agent = linux.agent({ workdir: '/tmp' });
   const session = await agent.session();
-  await assert.rejects(() => session.send('ls'), ExecNotSupportedError);
+  const listed = await session.send('cat a.txt');
+  assert.match(listed.stdout, /hello/);
   await session.close();
-  await assert.rejects(async () => { for await (const _ of agent.stream('ls')) { /* drain */ } }, ExecNotSupportedError);
-  assert.throws(() => agent.toolDefinition(), ExecNotSupportedError);
+
+  const chunks: string[] = [];
+  for await (const chunk of agent.stream('echo streamed')) chunks.push(chunk);
+  assert.match(chunks.join(''), /streamed/);
+
+  const tool = agent.toolDefinition();
+  assert.equal(tool.name, 'run_shell');
   await linux.shutdown();
 });
 

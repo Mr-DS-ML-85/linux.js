@@ -41,6 +41,26 @@ export {
 } from './transport.js';
 export type { NetworkTransport, NetworkSocket } from './transport.js';
 
+// Client-side package manager (epkg)
+export {
+  Epkg,
+  EpkgError,
+  epkgDemoRegistry,
+  sha256Hex,
+  sourceUrl,
+  humanBytes,
+  createWasiImports,
+} from './epkg.js';
+export type {
+  EpkgEntry,
+  EpkgRegistry,
+  EpkgRuntime,
+  EpkgSource,
+  InstalledPackage,
+  EpkgHost,
+  WasiRunner,
+} from './epkg.js';
+
 // Runtime detection
 export { detectRuntime, capabilities, defaultLoaderHint } from './runtime.js';
 export type { Runtime, RuntimeCapabilities } from './runtime.js';

@@ -99,10 +99,26 @@ check('rm -r removes a tree; missing paths fail cleanly', async (linux) => {
   if (!threw) throw new Error('readFile of a missing file should throw');
 });
 
-check('exec() rejects with ExecNotSupportedError (no userland)', async (linux) => {
-  let err;
-  try { await linux.exec('uname -a'); } catch (e) { err = e; }
-  if (!(err instanceof ExecNotSupportedError)) throw new Error(`got ${err}`);
+check('exec() runs the built-in userland against the real kernel', async (linux) => {
+  const v = await linux.exec('uname -a');
+  if (v.exitCode !== 0) throw new Error(`uname failed: ${v.stderr}`);
+  if (!/Linux/.test(v.stdout)) throw new Error(`unexpected uname: ${v.stdout}`);
+
+  const mem = await linux.exec('cat /proc/meminfo | grep MemTotal');
+  if (!/MemTotal/.test(mem.stdout)) throw new Error(`pipe/grep failed: ${JSON.stringify(mem.stdout)}`);
+
+  await linux.writeFile('/work/note.txt', 'hello\n');
+  const cat = await linux.exec('cat /work/note.txt');
+  if (cat.stdout !== 'hello\n') throw new Error(`cat failed: ${JSON.stringify(cat.stdout)}`);
+
+  const ls = await linux.exec('ls -l /work');
+  if (!/note\.txt/.test(ls.stdout)) throw new Error(`ls failed: ${ls.stdout}`);
+
+  const redir = await linux.exec('echo hi > /tmp/x.txt && cat /tmp/x.txt');
+  if (redir.stdout !== 'hi\n') throw new Error(`redirect failed: ${JSON.stringify(redir.stdout)}`);
+
+  const missing = await linux.exec('definitely_not_a_command');
+  if (missing.exitCode !== 1) throw new Error('unknown command should exit 1');
 });
 
 check('agent file tools stay inside the workdir', async (linux) => {
